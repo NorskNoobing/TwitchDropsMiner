@@ -1380,6 +1380,7 @@ class Twitch:
         self, ops: GQLOperation | list[GQLOperation]
     ) -> JsonType | list[JsonType]:
         gql_logger.debug(f"GQL Request: {ops}")
+        retry_inventory = ops == GQL_QUERIES["Inventory"]
         backoff = ExponentialBackoff(maximum=60)
         # Use a flag to retry the request a single time, if a specific set of errors is encountered
         single_retry: bool = True
@@ -1403,7 +1404,17 @@ class Twitch:
             for response_json in response_list:
                 # GQL error handling
                 if "errors" in response_json:
-                    for error_dict in response_json["errors"]:
+                    errors = response_json["errors"]
+                    if retry_inventory:
+                        messages = {error.get("message") for error in errors}
+                        if "service error" in messages:
+                            if messages != {"service error"} or "error" in response_json:
+                                raise GQLException(errors)
+                            delay = max(5, delay)
+                            logger.warning("Retrying a service error for Inventory in %.1fs", delay)
+                            force_retry = True
+                            break
+                    for error_dict in errors:
                         if "message" in error_dict:
                             if (
                                 single_retry
