@@ -1135,7 +1135,7 @@ class Twitch:
         msg_type = message["type"]
         channel = self.channels.get(channel_id)
         if channel is None:
-            logger.error(f"Stream state change for a non-existing channel: {channel_id}")
+            logger.warning(f"Stream state change for a non-existing channel: {channel_id}")
             return
         if msg_type == "viewcount":
             if not channel.online:

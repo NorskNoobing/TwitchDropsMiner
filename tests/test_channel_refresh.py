@@ -76,9 +76,44 @@ def test_stream_event_during_discovery_keeps_tracked_channel(
         asyncio.run(check())
 
 
-def test_genuinely_unknown_channel_still_reports_error(client, caplog):
-    with caplog.at_level(logging.ERROR, logger="TwitchDrops"):
-        asyncio.run(
-            client.process_stream_state(99999, {"type": "viewcount", "viewers": 1})
+def test_stale_stream_update_is_logged_without_alerting_discord(
+    client, caplog, monkeypatch, tmp_path
+):
+    from webui.handlers import WebUIOutputHandler
+    from webui.notifications.config import NotificationConfig, NotificationDestination
+    from webui.notifications.service import NotificationService
+
+    config = NotificationConfig(tmp_path / "notifications.json")
+    config.add(NotificationDestination(url="https://discord.com/api/webhooks/1/test"))
+    notifications = NotificationService(config)
+    output = SimpleNamespace(print=MagicMock(), notification_service=notifications)
+    handler = WebUIOutputHandler(output)
+    logger = logging.getLogger("TwitchDrops")
+    post = MagicMock()
+    post.return_value.__aenter__.return_value.status = 204
+    monkeypatch.setattr("aiohttp.ClientSession.post", post)
+
+    async def check():
+        await client.process_stream_state(99999, {"type": "viewcount", "viewers": 1})
+        assert any(
+            record.levelno == logging.WARNING
+            and "non-existing channel: 99999" in record.getMessage()
+            for record in caplog.records
         )
-    assert "non-existing channel: 99999" in caplog.text
+        assert not notifications._tasks
+
+        with pytest.raises(KeyError, match="type"):
+            await client.process_stream_state(99999, {})
+        await asyncio.gather(*notifications._tasks)
+
+        post.assert_called_once()
+        embed = post.call_args.kwargs["json"]["embeds"][0]
+        assert embed["title"] == "Twitch Drops Miner error"
+        assert "KeyError" in embed["description"]
+
+    logger.addHandler(handler)
+    try:
+        with caplog.at_level(logging.WARNING, logger="TwitchDrops"):
+            asyncio.run(check())
+    finally:
+        logger.removeHandler(handler)
