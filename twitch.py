@@ -679,6 +679,9 @@ class Twitch:
                 await self.shutdown()
             except ExitRequest:
                 break
+            except GQLException:
+                logger.error("Twitch GraphQL request failed and the mining backend stopped")
+                raise
             except aiohttp.ContentTypeError as exc:
                 raise RequestException(_("login", "unexpected_content")) from exc
 
@@ -1423,9 +1426,11 @@ class Twitch:
                                     "PersistedQueryNotFound",
                                 )
                             ):
-                                logger.error(
-                                    f"Retrying a {error_dict['message']} for "
-                                    f"{response_json['extensions']['operationName']}"
+                                message = error_dict["message"]
+                                level = logging.WARNING if message == "service error" else logging.ERROR
+                                logger.log(
+                                    level, "Retrying a %s for %s",
+                                    message, response_json["extensions"]["operationName"],
                                 )
                                 single_retry = False
                                 if delay < 5:

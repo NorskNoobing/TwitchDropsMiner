@@ -1,6 +1,7 @@
 """Exercise Inventory retries with Twitch responses supplied in memory."""
 
 import asyncio
+import logging
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
@@ -77,3 +78,77 @@ def test_other_operations_still_retry_service_error_once(gql_client):
 
     assert response_json.await_count == 2
     sleep.assert_awaited_once_with(5)
+
+
+@pytest.mark.parametrize(
+    ("query_name", "operation_name"),
+    [
+        ("Campaigns", "ViewerDropsDashboard"),
+        ("CampaignDetails", "DropCampaignDetails"),
+    ],
+)
+@pytest.mark.parametrize("retry_succeeds", [True, False])
+def test_campaign_service_retry_alerts_only_if_backend_fails(
+    gql_client, caplog, monkeypatch, tmp_path, query_name, operation_name, retry_succeeds
+):
+    from twitch import Twitch
+    from webui.handlers import WebUIOutputHandler
+    from webui.notifications.config import NotificationConfig, NotificationDestination
+    from webui.notifications.service import NotificationService
+
+    request, response_json, sleep = gql_client
+    query = GQL_QUERIES[query_name]
+    if query_name == "CampaignDetails":
+        query = [query.with_variables({"channelLogin": "1", "dropID": "test"})]
+    client = request.__self__
+    client.settings = SimpleNamespace(dump=False)
+    client._run = lambda: request(query)
+    error = {
+        "errors": [{"message": "service error"}],
+        "extensions": {"operationName": operation_name},
+    }
+    success = {"data": {}}
+    responses = [error, success if retry_succeeds else error]
+    response_json.side_effect = (
+        [[item] for item in responses] if isinstance(query, list) else responses
+    )
+
+    config = NotificationConfig(tmp_path / "notifications.json")
+    config.add(NotificationDestination(url="https://discord.com/api/webhooks/1/test"))
+    notifications = NotificationService(config)
+    output = SimpleNamespace(print=MagicMock(), notification_service=notifications)
+    handler = WebUIOutputHandler(output)
+    logger = logging.getLogger("TwitchDrops")
+    post = MagicMock()
+    post.return_value.__aenter__.return_value.status = 204
+    monkeypatch.setattr("aiohttp.ClientSession.post", post)
+
+    async def check():
+        if retry_succeeds:
+            await Twitch.run(client)
+        else:
+            with pytest.raises(GQLException, match="service error"):
+                await Twitch.run(client)
+        await asyncio.gather(*notifications._tasks)
+
+    logger.addHandler(handler)
+    try:
+        with caplog.at_level(logging.WARNING, logger="TwitchDrops"):
+            asyncio.run(check())
+    finally:
+        logger.removeHandler(handler)
+
+    assert response_json.await_count == 2
+    sleep.assert_awaited_once_with(5)
+    assert [
+        record.levelno
+        for record in caplog.records
+        if record.getMessage() == f"Retrying a service error for {operation_name}"
+    ] == [logging.WARNING]
+    if retry_succeeds:
+        post.assert_not_called()
+    else:
+        post.assert_called_once()
+        embed = post.call_args.kwargs["json"]["embeds"][0]
+        assert embed["title"] == "Twitch Drops Miner error"
+        assert "Twitch GraphQL request failed" in embed["description"]
